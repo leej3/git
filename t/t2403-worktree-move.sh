@@ -282,6 +282,20 @@ test_expect_success SYMLINKS 'remove a linked worktree with a directory symlink 
 	git show-ref --verify refs/heads/symlink-branch
 '
 
+test_expect_success SYMLINKS 'directory symlink requires a backlink to the .git entry' '
+	git worktree add -b bad-backlink bad-backlink &&
+	admin=.git/worktrees/bad-backlink &&
+	rm bad-backlink/.git &&
+	ln -s ../"$admin" bad-backlink/.git &&
+	cp "$admin/gitdir" saved-backlink &&
+	echo "$(pwd)/bad-backlink" >"$admin/gitdir" &&
+	test_must_fail git worktree remove -f bad-backlink 2>err &&
+	test_grep "invalid worktree backlink" err &&
+	test -L bad-backlink/.git &&
+	mv saved-backlink "$admin/gitdir" &&
+	git worktree remove bad-backlink
+'
+
 test_expect_success SYMLINKS 'refuse to remove a worktree whose .git symlink points to the wrong directory' '
 	git worktree add -b wrong-branch wrong-target &&
 	rm wrong-target/.git &&

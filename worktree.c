@@ -360,6 +360,39 @@ static void strbuf_addf_gently(struct strbuf *buf, const char *fmt, ...)
 	va_end(params);
 }
 
+/*
+ * get_linked_worktree() derives wt->path from the admin directory's
+ * gitdir file, even when the file names a directory without "/.git".
+ * For a .git directory symlink require the backlink to name the actual
+ * .git entry. Resolve only its parent, since the last component is the
+ * symlink back to the admin directory.
+ */
+static int worktree_symlink_backlink_matches(const struct worktree *wt,
+					    const char *admin)
+{
+	struct strbuf backlink = STRBUF_INIT;
+	struct strbuf parent = STRBUF_INIT;
+	struct strbuf checkout = STRBUF_INIT;
+	int matches = 0;
+
+	strbuf_addf(&parent, "%s/gitdir", admin);
+	if (strbuf_read_file(&backlink, parent.buf, 0) <= 0)
+		goto done;
+	strbuf_rtrim(&backlink);
+	if (!strbuf_strip_suffix(&backlink, "/.git"))
+		goto done;
+	if (!is_absolute_path(backlink.buf))
+		strbuf_insertf(&backlink, 0, "%s/", admin);
+	if (strbuf_realpath(&parent, backlink.buf, 0) &&
+	    strbuf_realpath(&checkout, wt->path, 0))
+		matches = !fspathcmp(parent.buf, checkout.buf);
+done:
+	strbuf_release(&backlink);
+	strbuf_release(&parent);
+	strbuf_release(&checkout);
+	return matches;
+}
+
 int validate_worktree(const struct worktree *wt, struct strbuf *errmsg,
 		      unsigned flags)
 {
@@ -432,6 +465,12 @@ int validate_worktree(const struct worktree *wt, struct strbuf *errmsg,
 		strbuf_addf_gently(errmsg, _("'%s' does not point back to '%s'"),
 				   wt->path, repo_common_path_replace(wt->repo, &buf,
 								      "worktrees/%s", wt->id));
+	else if (err == READ_GITFILE_ERR_IS_A_DIR &&
+		 !worktree_symlink_backlink_matches(wt, realpath.buf)) {
+		strbuf_addf_gently(errmsg, _("invalid worktree backlink for '%s'"),
+				   wt_path.buf);
+		ret = -1;
+	}
 done:
 	free(path);
 	strbuf_release(&buf);
