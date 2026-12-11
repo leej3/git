@@ -131,10 +131,10 @@ int validate_worktree(const struct worktree *wt,
 		      unsigned flags);
 
 /*
- * Update worktrees/xxx/gitdir with the new path.
+ * Move a linked worktree and relink the Git metadata of installed submodules.
  */
-void update_worktree_location(struct worktree *wt, const char *path_,
-			      int use_relative_paths, int keep_symlink);
+int move_worktree_with_submodules(struct worktree *wt, const char *path,
+				 int use_relative_paths);
 
 typedef void (* worktree_repair_fn)(int iserr, const char *path,
 				    const char *msg, void *cb_data);

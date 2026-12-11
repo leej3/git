@@ -14,6 +14,12 @@
 #include "dir.h"
 #include "wt-status.h"
 #include "config.h"
+#include "lockfile.h"
+#include "read-cache-ll.h"
+#include "sparse-index.h"
+#include "tree.h"
+#include "string-list.h"
+#include "wrapper.h"
 
 void free_worktree(struct worktree *worktree)
 {
@@ -478,38 +484,6 @@ done:
 	strbuf_release(&realpath);
 	strbuf_release(&target);
 	return ret;
-}
-
-static void write_worktree_links(struct repository *repo,
-				 const char *dotgit, const char *gitdir,
-				 int use_relative_paths, int keep_symlink);
-
-void update_worktree_location(struct worktree *wt, const char *path_,
-			      int use_relative_paths, int keep_symlink)
-{
-	struct strbuf path = STRBUF_INIT;
-	struct strbuf dotgit = STRBUF_INIT;
-	struct strbuf gitdir = STRBUF_INIT;
-	char *wt_gitdir;
-
-	if (is_main_worktree(wt))
-		BUG("can't relocate main worktree");
-
-	wt_gitdir = repo_common_path(wt->repo, "worktrees/%s/gitdir", wt->id);
-	strbuf_realpath(&gitdir, wt_gitdir, 1);
-	strbuf_realpath(&path, path_, 1);
-	strbuf_addf(&dotgit, "%s/.git", path.buf);
-	if (fspathcmp(wt->path, path.buf)) {
-		write_worktree_links(wt->repo, dotgit.buf, gitdir.buf,
-				     use_relative_paths, keep_symlink);
-
-		free(wt->path);
-		wt->path = strbuf_detach(&path, NULL);
-	}
-	strbuf_release(&path);
-	strbuf_release(&dotgit);
-	strbuf_release(&gitdir);
-	free(wt_gitdir);
 }
 
 int is_worktree_being_rebased(const struct worktree *wt,
@@ -1155,24 +1129,480 @@ cleanup:
 	return res;
 }
 
-static void replace_worktree_symlink(const char *dotgit, const char *target)
+static int replace_worktree_symlink(const char *dotgit, const char *target)
 {
 	struct strbuf template = STRBUF_INIT;
 	struct tempfile *tmp;
 
 	strbuf_addf(&template, "%s-XXXXXX", dotgit);
-	tmp = xmks_tempfile(template.buf);
-	if (close_tempfile_gently(tmp) ||
+	tmp = mks_tempfile_m(template.buf, 0600);
+	if (!tmp || close_tempfile_gently(tmp) ||
 	    unlink(get_tempfile_path(tmp)) ||
 	    symlink(target, get_tempfile_path(tmp)) ||
-	    rename_tempfile(&tmp, dotgit))
-		die_errno(_("cannot replace worktree symlink '%s'"), dotgit);
+	    rename_tempfile(&tmp, dotgit)) {
+		int saved_errno = errno;
+		delete_tempfile(&tmp);
+		strbuf_release(&template);
+		errno = saved_errno;
+		return -1;
+	}
 	strbuf_release(&template);
+	return 0;
 }
 
-static void write_worktree_links(struct repository *repo,
-				 const char *dotgit, const char *gitdir,
-				 int use_relative_paths, int keep_symlink)
+static void enable_relative_worktrees(struct repository *repo)
+{
+	if (repo->repository_format_relative_worktrees)
+		return;
+	if (upgrade_repository_format(repo, 1) < 0)
+		die(_("unable to upgrade repository format to support relative worktrees"));
+	if (repo_config_set_gently(repo, "extensions.relativeWorktrees", "true"))
+		die(_("unable to set extensions.relativeWorktrees setting"));
+	repo->repository_format_relative_worktrees = 1;
+}
+
+enum move_edit_kind {
+	MOVE_LINK_FILE,
+	MOVE_LINK_SYMLINK,
+	MOVE_WORKTREE_CONFIG,
+};
+
+struct move_edit {
+	char *path;
+	char *value;
+	enum move_edit_kind kind;
+	struct lock_file lock;
+	char *backup;
+	int applied;
+};
+
+struct worktree_move {
+	const char *source;
+	const char *destination;
+	struct move_edit *edits;
+	size_t nr, alloc;
+};
+
+static char *moved_path(const struct worktree_move *move, const char *path)
+{
+	const char *suffix;
+
+	if (skip_prefix(path, move->source, &suffix) &&
+	    (!*suffix || is_dir_sep(*suffix)))
+		return xstrfmt("%s%s", move->destination, suffix);
+	return xstrdup(path);
+}
+
+static void add_move_edit(struct worktree_move *move, const char *path,
+			  const char *value, enum move_edit_kind kind)
+{
+	struct move_edit edit = {
+		.path = moved_path(move, path),
+		.value = xstrdup(value),
+		.kind = kind,
+	};
+
+	ALLOC_GROW(move->edits, move->nr + 1, move->alloc);
+	move->edits[move->nr++] = edit;
+}
+
+static int collect_submodule_moves(struct worktree_move *move,
+				   struct repository *repo, const char *checkout);
+
+static int collect_submodule_move(struct worktree_move *move, const char *checkout)
+{
+	struct strbuf dotgit = STRBUF_INIT, actual = STRBUF_INIT, link = STRBUF_INIT;
+	struct strbuf relative = STRBUF_INIT, owner = STRBUF_INIT;
+	struct key_value_info origin = { 0 };
+	struct repository child;
+	struct stat st;
+	const char *worktree, *config_suffix, *value;
+	char *gitdir = NULL, *new_gitdir = NULL, *new_checkout = NULL;
+	char *worktrees = NULL, *config = NULL, *checkout_path = NULL;
+	int bare, gitfile_error, ret = -1, is_directory, is_symlink;
+
+	strbuf_addf(&dotgit, "%s/.git", checkout);
+	if (lstat(dotgit.buf, &st)) {
+		if (errno == ENOENT || errno == ENOTDIR)
+			ret = 0; /* An uninstalled submodule. */
+		else
+			error_errno(_("cannot inspect '%s'"), dotgit.buf);
+		goto out;
+	}
+
+	/* Do not follow a symlink in any checkout path component. */
+	checkout_path = real_pathdup(checkout, 0);
+	if (!checkout_path || fspathcmp(checkout_path, checkout)) {
+		error(_("submodule checkout '%s' is not a real directory"), checkout);
+		goto out;
+	}
+
+	is_directory = S_ISDIR(st.st_mode);
+	is_symlink = S_ISLNK(st.st_mode);
+	if (is_directory || is_symlink) {
+		gitdir = real_pathdup(dotgit.buf, 0);
+		if (!gitdir || !is_git_directory(gitdir) ||
+		    (is_symlink && strbuf_readlink(&link, dotgit.buf, st.st_size)))
+			goto invalid;
+	} else {
+		if (!S_ISREG(st.st_mode) || read_gitfile_raw(&link, dotgit.buf))
+			goto invalid;
+		gitdir = xstrdup_or_null(read_gitfile_gently(dotgit.buf, &gitfile_error));
+	}
+	if (!gitdir || repo_init(&child, gitdir, checkout))
+		goto invalid;
+
+	/*
+	 * A linked child has a separate backlink. A child repository with
+	 * linked checkouts can also have consumers outside the moved tree.
+	 * Leave both cases alone until we can relocate all their links.
+	 */
+	worktrees = repo_git_path(&child, "worktrees");
+	if (fspathcmp(child.gitdir, child.commondir) ||
+	    (file_exists(worktrees) && !is_empty_dir(worktrees))) {
+		error(_("cannot move submodule '%s' with linked worktrees"), checkout);
+		goto clear;
+	}
+
+	new_gitdir = moved_path(move, gitdir);
+	new_checkout = moved_path(move, checkout);
+
+	if (!repo_config_get_bool(&child, "core.bare", &bare) && bare)
+		goto owner_mismatch;
+
+	/* Resolve the effective setting and only edit a local config file. */
+	if (!repo_config_get_value(&child, "core.worktree", &worktree)) {
+		if (!worktree)
+			goto owner_mismatch;
+		if (is_absolute_path(worktree))
+			strbuf_addstr(&owner, worktree);
+		else
+			strbuf_addf(&owner, "%s/%s", gitdir, worktree);
+		if (!strbuf_realpath(&actual, owner.buf, 0) ||
+		    fspathcmp(actual.buf, checkout))
+			goto owner_mismatch;
+
+		git_configset_get_value(child.config, "core.worktree", &worktree, &origin);
+		if (!origin.filename)
+			goto owner_mismatch;
+		config = real_pathdup(origin.filename, 0);
+		if (!config || !skip_prefix(config, gitdir, &config_suffix) ||
+		    (strcmp(config_suffix, "/config") &&
+		     strcmp(config_suffix, "/config.worktree")))
+			goto owner_mismatch;
+
+		value = is_absolute_path(worktree) ? new_checkout :
+			relative_path(new_checkout, new_gitdir, &relative);
+		if (strcmp(worktree, value))
+			add_move_edit(move, config, value, MOVE_WORKTREE_CONFIG);
+	} else if (!is_directory) {
+		goto owner_mismatch;
+	}
+
+	if (!is_directory) {
+		const char *target = is_absolute_path(link.buf) ? new_gitdir :
+			relative_path(new_gitdir, new_checkout, &relative);
+
+		if (strcmp(link.buf, target)) {
+			char *value = is_symlink ? xstrdup(target) : xstrfmt("gitdir: %s\n", target);
+			add_move_edit(move, dotgit.buf, value,
+				      is_symlink ? MOVE_LINK_SYMLINK : MOVE_LINK_FILE);
+			free(value);
+		}
+	}
+	ret = collect_submodule_moves(move, &child, checkout);
+	goto clear;
+
+owner_mismatch:
+	error(_("submodule Git directory '%s' does not identify '%s' as its worktree"),
+	      gitdir, checkout);
+clear:
+	repo_clear(&child);
+	goto out;
+
+invalid:
+	error(_("invalid Git metadata for submodule '%s'"), checkout);
+out:
+	free(checkout_path);
+	free(worktrees);
+	free(config);
+	free(new_checkout);
+	free(new_gitdir);
+	free(gitdir);
+	strbuf_release(&owner);
+	strbuf_release(&relative);
+	strbuf_release(&link);
+	strbuf_release(&actual);
+	strbuf_release(&dotgit);
+	return ret;
+}
+
+struct gitlink_walk {
+	const char *checkout;
+	struct string_list *paths;
+};
+
+static int collect_tree_gitlinks(const struct object_id *oid UNUSED,
+				 struct strbuf *base, const char *name,
+				 unsigned int mode, void *data)
+{
+	struct gitlink_walk *walk = data;
+	size_t len = base->len;
+	int recurse = 0;
+
+	strbuf_addstr(base, name);
+	if (S_ISDIR(mode)) {
+		/* An absent sparse checkout directory has no installed child. */
+		char *path = xstrfmt("%s/%s", walk->checkout, base->buf);
+		recurse = is_directory(path) ? READ_TREE_RECURSIVE : 0;
+		free(path);
+	} else if (S_ISGITLINK(mode)) {
+		string_list_insert(walk->paths, base->buf);
+	}
+	strbuf_setlen(base, len);
+	return recurse;
+}
+
+static int collect_submodule_moves(struct worktree_move *move,
+				   struct repository *repo, const char *checkout)
+{
+	struct string_list paths = STRING_LIST_INIT_DUP;
+	struct gitlink_walk walk = { .checkout = checkout, .paths = &paths };
+	struct pathspec all = { 0 };
+	struct object_id head;
+	int ret = -1;
+
+	repo->fetch_if_missing = 0;
+	if (repo_read_index(repo) < 0) {
+		error(_("cannot read submodule paths from the index of '%s'"), checkout);
+		goto out;
+	}
+	ensure_full_index(repo->index);
+	for (size_t i = 0; i < repo->index->cache_nr; i++) {
+		const struct cache_entry *ce = repo->index->cache[i];
+		if (S_ISGITLINK(ce->ce_mode))
+			string_list_insert(&paths, ce->name);
+	}
+
+	/* A staged deletion can leave the installed child in the worktree. */
+	if (!refs_read_ref(get_main_ref_store(repo), "HEAD", &head)) {
+		struct tree *tree = repo_parse_tree_indirect(repo, &head);
+		if (!tree || read_tree(repo, tree, &all, collect_tree_gitlinks, &walk)) {
+			error(_("cannot read submodule paths from HEAD of '%s'"), checkout);
+			goto out;
+		}
+	}
+
+	for (size_t i = 0; i < paths.nr; i++) {
+		char *path = xstrfmt("%s/%s", checkout, paths.items[i].string);
+		int err = collect_submodule_move(move, path);
+		free(path);
+		if (err)
+			goto out;
+	}
+	ret = 0;
+out:
+	string_list_clear(&paths, 0);
+	return ret;
+}
+
+static int prepare_move_edit(struct repository *repo, struct move_edit *edit)
+{
+	struct strbuf original = STRBUF_INIT;
+	char *template = NULL;
+	const char *lock_path;
+	struct stat st;
+	int fd, backup_fd = -1, ret = -1;
+
+	fd = repo_hold_lock_file_for_update(repo, &edit->lock, edit->path, LOCK_NO_DEREF);
+	if (fd < 0 || lstat(edit->path, &st))
+		goto out;
+
+	template = xstrfmt("%s-move-XXXXXX", edit->path);
+	backup_fd = git_mkstemp_mode(template, 0600);
+	if (backup_fd < 0)
+		goto out;
+	edit->backup = template;
+	template = NULL;
+
+	lock_path = get_lock_file_path(&edit->lock);
+	if (edit->kind == MOVE_LINK_SYMLINK) {
+		int close_result = close(backup_fd);
+		backup_fd = -1;
+		if (close_result || strbuf_readlink(&original, edit->path, st.st_size) ||
+		    unlink(edit->backup) || symlink(original.buf, edit->backup) ||
+		    close_lock_file_gently(&edit->lock) ||
+		    replace_worktree_symlink(lock_path, edit->value))
+			goto out;
+	} else {
+		const char *value = edit->value;
+		size_t len = strlen(value);
+
+		if (!S_ISREG(st.st_mode)) {
+			errno = EINVAL;
+			goto out;
+		}
+		if (strbuf_read_file(&original, edit->path, 0) < 0 ||
+		    fchmod(backup_fd, st.st_mode & 0777) ||
+		    write_in_full(backup_fd, original.buf, original.len) < 0 ||
+		    fchmod(fd, st.st_mode & 0777))
+			goto out;
+
+		if (edit->kind == MOVE_WORKTREE_CONFIG) {
+			value = original.buf;
+			len = original.len;
+		}
+		if (write_in_full(fd, value, len) < 0 ||
+		    close_lock_file_gently(&edit->lock))
+			goto out;
+		if (edit->kind == MOVE_WORKTREE_CONFIG &&
+		    repo_config_set_in_file_gently(repo, lock_path, "core.worktree", NULL, edit->value)) {
+			errno = EINVAL;
+			goto out;
+		}
+	}
+
+	ret = 0;
+out:
+	if (backup_fd >= 0 && close(backup_fd) && !ret)
+		ret = -1;
+	if (ret)
+		error_errno(_("cannot prepare worktree metadata '%s'"), edit->path);
+	free(template);
+	strbuf_release(&original);
+	return ret;
+}
+
+int move_worktree_with_submodules(struct worktree *wt, const char *path,
+				 int use_relative_paths)
+{
+	struct worktree_move move = { 0 };
+	struct repository checkout;
+	struct strbuf gitfile = STRBUF_INIT, backlink = STRBUF_INIT, rel = STRBUF_INIT;
+	struct stat st;
+	char *source = real_pathdup(wt->path, 1);
+	char *destination = real_pathdup(path, 0);
+	char *admin = get_worktree_git_dir(wt);
+	char *gitdir = real_pathdup(admin, 1);
+	char *dotgit = xstrfmt("%s/.git", source);
+	const char *target;
+	int ret = -1, restored = 1;
+	int fail_after_first = git_env_bool("GIT_TEST_WORKTREE_MOVE_FAIL_AFTER_FIRST_EDIT", 0);
+
+	if (!lstat(path, &st) && S_ISLNK(st.st_mode)) {
+		error(_("worktree destination '%s' is a symbolic link"), path);
+		goto out;
+	}
+	if (!destination) {
+		error(_("cannot resolve worktree destination '%s'"), path);
+		goto out;
+	}
+
+	move.source = source;
+	move.destination = destination;
+	if (repo_init(&checkout, gitdir, source)) {
+		error(_("cannot open worktree '%s'"), source);
+		goto out;
+	}
+	ret = collect_submodule_moves(&move, &checkout, source);
+	repo_clear(&checkout);
+	if (ret)
+		goto out;
+
+	ret = -1;
+	if (lstat(dotgit, &st)) {
+		error_errno(_("cannot inspect '%s'"), dotgit);
+		goto out;
+	}
+	target = use_relative_paths ? relative_path(gitdir, destination, &rel) : gitdir;
+	if (S_ISLNK(st.st_mode)) {
+		add_move_edit(&move, dotgit, target, MOVE_LINK_SYMLINK);
+	} else {
+		strbuf_addf(&gitfile, "gitdir: %s\n", target);
+		add_move_edit(&move, dotgit, gitfile.buf, MOVE_LINK_FILE);
+	}
+	strbuf_addf(&backlink, "%s/gitdir", gitdir);
+	target = use_relative_paths ? relative_path(destination, gitdir, &rel) : destination;
+	strbuf_reset(&gitfile);
+	strbuf_addf(&gitfile, "%s/.git\n", target);
+	add_move_edit(&move, backlink.buf, gitfile.buf, MOVE_LINK_FILE);
+
+	if (use_relative_paths)
+		enable_relative_worktrees(wt->repo);
+
+	if (rename(source, destination)) {
+		error_errno(_("failed to move '%s' to '%s'"), source, destination);
+		goto out;
+	}
+
+	/*
+	 * Prepare every replacement before committing any of them. The
+	 * backup files let us undo committed replacements as well, so a failed
+	 * metadata update can put the whole checkout back at its old path.
+	 */
+	for (size_t i = 0; i < move.nr; i++)
+		if (prepare_move_edit(wt->repo, &move.edits[i]))
+			goto rollback;
+	for (size_t i = 0; i < move.nr; i++) {
+		struct move_edit *edit = &move.edits[i];
+
+		int failed;
+		if (i && fail_after_first) {
+			errno = EIO;
+			failed = 1;
+		} else {
+			failed = commit_lock_file(&edit->lock);
+		}
+		if (failed) {
+			error_errno(_("cannot update worktree metadata '%s'"), edit->path);
+			goto rollback;
+		}
+		edit->applied = 1;
+	}
+	ret = 0;
+	goto out;
+
+rollback:
+	for (size_t i = move.nr; i > 0; i--) {
+		struct move_edit *edit = &move.edits[i - 1];
+		rollback_lock_file(&edit->lock);
+		if (edit->applied && rename(edit->backup, edit->path)) {
+			error_errno(_("cannot restore '%s'; its original metadata is in '%s'"),
+				    edit->path, edit->backup);
+			/* Retain this backup for manual recovery. */
+			FREE_AND_NULL(edit->backup);
+			restored = 0;
+		}
+		if (edit->backup)
+			unlink_or_warn(edit->backup);
+		FREE_AND_NULL(edit->backup);
+	}
+	if (restored && rename(destination, source))
+		error_errno(_("cannot move '%s' back to '%s'"), destination, source);
+
+out:
+	for (size_t i = 0; i < move.nr; i++) {
+		if (move.edits[i].backup)
+			unlink_or_warn(move.edits[i].backup);
+		free(move.edits[i].backup);
+		free(move.edits[i].path);
+		free(move.edits[i].value);
+	}
+	free(move.edits);
+	free(dotgit);
+	free(admin);
+	free(gitdir);
+	free(destination);
+	free(source);
+	strbuf_release(&rel);
+	strbuf_release(&backlink);
+	strbuf_release(&gitfile);
+	return ret;
+}
+
+void write_worktree_linking_files(struct repository *repo,
+				  const char *dotgit, const char *gitdir,
+				  int use_relative_paths)
 {
 	struct strbuf path = STRBUF_INIT;
 	struct strbuf repo_path = STRBUF_INIT;
@@ -1185,33 +1615,17 @@ static void write_worktree_links(struct repository *repo,
 	strbuf_strip_suffix(&repo_path, "/gitdir");
 	strbuf_realpath(&repo_path, repo_path.buf, 1);
 
-	if (use_relative_paths && !repo->repository_format_relative_worktrees) {
-		if (upgrade_repository_format(repo, 1) < 0)
-			die(_("unable to upgrade repository format to support relative worktrees"));
-		if (repo_config_set_gently(repo, "extensions.relativeWorktrees", "true"))
-			die(_("unable to set extensions.relativeWorktrees setting"));
-		repo->repository_format_relative_worktrees = 1;
-	}
+	if (use_relative_paths)
+		enable_relative_worktrees(repo);
 
-	if (keep_symlink)
-		replace_worktree_symlink(dotgit, use_relative_paths ?
-					  relative_path(repo_path.buf, path.buf, &tmp) : repo_path.buf);
 	if (use_relative_paths)
 		write_file(gitdir, "%s/.git", relative_path(path.buf, repo_path.buf, &tmp));
 	else
 		write_file(gitdir, "%s/.git", path.buf);
-	if (!keep_symlink)
-		write_file(dotgit, "gitdir: %s", use_relative_paths ?
-			   relative_path(repo_path.buf, path.buf, &tmp) : repo_path.buf);
+	write_file(dotgit, "gitdir: %s", use_relative_paths ?
+		   relative_path(repo_path.buf, path.buf, &tmp) : repo_path.buf);
 
 	strbuf_release(&path);
 	strbuf_release(&repo_path);
 	strbuf_release(&tmp);
-}
-
-void write_worktree_linking_files(struct repository *repo,
-				  const char *dotgit, const char *gitdir,
-				  int use_relative_paths)
-{
-	write_worktree_links(repo, dotgit, gitdir, use_relative_paths, 0);
 }

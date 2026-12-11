@@ -1286,13 +1286,13 @@ static void validate_no_submodules(const struct worktree *wt)
 	free(wt_gitdir);
 
 	if (found_submodules)
-		die(_("working trees containing submodules cannot be moved or removed"));
+		die(_("working trees containing submodules cannot be removed"));
 }
 
 static int move_worktree(int ac, const char **av, const char *prefix,
 			 struct repository *repo UNUSED)
 {
-	int force = 0, keep_symlink;
+	int force = 0, ret;
 	struct option options[] = {
 		OPT__FORCE(&force,
 			 N_("force move even if worktree is dirty or locked"),
@@ -1304,7 +1304,6 @@ static int move_worktree(int ac, const char **av, const char *prefix,
 	struct worktree **worktrees, *wt;
 	struct strbuf dst = STRBUF_INIT;
 	struct strbuf errmsg = STRBUF_INIT;
-	struct stat st;
 	const char *reason = NULL;
 	char *path;
 
@@ -1334,8 +1333,6 @@ static int move_worktree(int ac, const char **av, const char *prefix,
 	}
 	check_candidate_path(dst.buf, force, worktrees, "move");
 
-	validate_no_submodules(wt);
-
 	if (force < 2)
 		reason = worktree_lock_reason(wt);
 	if (reason) {
@@ -1347,20 +1344,13 @@ static int move_worktree(int ac, const char **av, const char *prefix,
 	if (validate_worktree(wt, &errmsg, WT_VALIDATE_WORKTREE_DIR_SYMLINK))
 		die(_("validation failed, cannot move working tree: %s"),
 		    errmsg.buf);
-	strbuf_reset(&errmsg);
-	strbuf_addf(&errmsg, "%s/.git", wt->path);
-	keep_symlink = !lstat(errmsg.buf, &st) && S_ISLNK(st.st_mode) &&
-		is_directory(errmsg.buf);
 	strbuf_release(&errmsg);
 
-	if (rename(wt->path, dst.buf) == -1)
-		die_errno(_("failed to move '%s' to '%s'"), wt->path, dst.buf);
-
-	update_worktree_location(wt, dst.buf, use_relative_paths, keep_symlink);
+	ret = move_worktree_with_submodules(wt, dst.buf, use_relative_paths);
 
 	strbuf_release(&dst);
 	free_worktrees(worktrees);
-	return 0;
+	return ret ? 1 : 0;
 }
 
 /*

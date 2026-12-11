@@ -146,11 +146,116 @@ test_expect_success 'move a repo with uninitialized submodule' '
 	)
 '
 
-test_expect_success 'not move a repo with initialized submodule' '
+test_expect_success 'move an inactive but installed submodule with local edits' '
+	test_config -C withsub submodule.sub.active false &&
 	(
 		cd withsub &&
-		git -c protocol.file.allow=always -C third submodule update &&
-		test_must_fail git worktree move third forth
+		git -c protocol.file.allow=always -C third submodule update --init &&
+		echo staged >third/sub/initial.t &&
+		git -C third/sub add initial.t &&
+		echo unstaged >third/sub/initial.t &&
+		echo local >third/sub/untracked &&
+		git -C third/sub status --porcelain >before &&
+		git -C third/sub ls-files --stage >index-before &&
+		mkdir -p deep/container &&
+		git worktree move third deep/container/fourth &&
+		test_path_is_missing third &&
+		test_path_is_file deep/container/fourth/sub/.git &&
+		git -C deep/container/fourth/sub status --porcelain >after &&
+		git -C deep/container/fourth/sub ls-files --stage >index-after &&
+		test_cmp before after &&
+		test_cmp index-before index-after &&
+		test_grep unstaged deep/container/fourth/sub/initial.t &&
+		test_grep local deep/container/fourth/sub/untracked &&
+		git worktree move --relative-paths deep/container/fourth third &&
+		git -C third/sub status --porcelain >after &&
+		test_cmp before after
+	)
+'
+
+test_expect_success 'refuse to move a submodule with a mismatched backlink' '
+	gitdir=$(git -C withsub/third/sub rev-parse --absolute-git-dir) &&
+	value=$(git config --file "$gitdir/config" core.worktree) &&
+	test_when_finished "git config --file \"$gitdir/config\" core.worktree \"$value\"" &&
+	(
+		cd withsub &&
+		git config --file "$gitdir/config" core.worktree "$PWD/sub" &&
+		test_must_fail git worktree move third deep/fourth 2>err &&
+		test_grep "does not identify" err &&
+		test_path_is_missing deep/fourth &&
+		test_path_is_file third/sub/untracked
+	)
+'
+
+test_expect_success 'refuse to move a submodule with a dependent worktree' '
+	test_when_finished "git -C withsub/third/sub worktree remove \"$PWD/withsub/dependent\"" &&
+	(
+		cd withsub &&
+		git -C third/sub worktree add --detach "$PWD/dependent" &&
+		test_must_fail git worktree move third deep/fourth 2>err &&
+		test_grep "with linked worktrees" err &&
+		test_path_is_missing deep/fourth &&
+		git -C dependent rev-parse --show-toplevel
+	)
+'
+
+test_expect_success 'a destination conflict leaves the source and local edits in place' '
+	(
+		cd withsub &&
+		mkdir -p occupied/third &&
+		echo existing >occupied/third/marker &&
+		test_must_fail git worktree move -f -f third occupied &&
+		test_grep existing occupied/third/marker &&
+		git -C third/sub status --porcelain >after &&
+		test_cmp before after
+	)
+'
+
+test_expect_success 'double force can move a locked checkout with an installed child' '
+	gitdir=$(git -C withsub/third rev-parse --absolute-git-dir) &&
+	test_when_finished "rm -f \"$gitdir/locked\"" &&
+	(
+		cd withsub &&
+		git worktree lock third &&
+		test_must_fail git worktree move -f third deep/fourth &&
+		git worktree move -f -f third deep/fourth &&
+		git -C deep/fourth/sub status --porcelain >after &&
+		test_cmp before after &&
+		test_path_is_file "$gitdir/locked" &&
+		git worktree move -f -f deep/fourth third
+	)
+'
+
+test_expect_success POSIXPERM,SANITY 'unwritable submodule metadata rolls back the directory move' '
+	gitdir=$(git -C withsub/third/sub rev-parse --absolute-git-dir) &&
+	test_when_finished "chmod u+w \"$gitdir\"" &&
+	(
+		cd withsub &&
+		chmod a-w "$gitdir" &&
+		test_must_fail git worktree move third deep/fourth 2>err &&
+		test_grep "cannot prepare worktree metadata" err &&
+		test_path_is_missing deep/fourth &&
+		git -C third/sub status --porcelain >after &&
+		test_cmp before after
+	)
+'
+
+test_expect_success 'a late metadata write failure rolls back committed edits' '
+	(
+		cd withsub &&
+		gitdir=$(git -C third/sub rev-parse --absolute-git-dir) &&
+		cp "$gitdir/config" config-before &&
+		cp third/sub/.git gitfile-before &&
+		test_must_fail env GIT_TEST_WORKTREE_MOVE_FAIL_AFTER_FIRST_EDIT=1 \
+			git worktree move third deep/fourth 2>err &&
+		test_grep "cannot update worktree metadata" err &&
+		test_path_is_missing deep/fourth &&
+		test_cmp config-before "$gitdir/config" &&
+		test_cmp gitfile-before third/sub/.git &&
+		git -C third/sub status --porcelain >after &&
+		test_cmp before after &&
+		git worktree move third deep/fourth &&
+		git worktree move deep/fourth third
 	)
 '
 
