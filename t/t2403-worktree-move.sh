@@ -437,4 +437,29 @@ test_expect_success SYMLINKS 'directory symlink requires a backlink to the .git 
 	git worktree remove bad-backlink
 '
 
+test_expect_success SYMLINKS 'move updates core.worktree in a linked checkout' '
+	git worktree add --detach configured &&
+	git config extensions.worktreeConfig true &&
+	rm configured/.git &&
+	ln -s ../.git/worktrees/configured configured/.git &&
+	git -C configured config --worktree core.worktree "$(pwd)/configured" &&
+	git worktree move configured relocated-configured &&
+	echo "$(pwd)/relocated-configured" >expect &&
+	git -C relocated-configured rev-parse --show-toplevel >actual &&
+	test_cmp expect actual &&
+	git -C relocated-configured config --worktree core.worktree ../../../relocated-configured &&
+	git worktree move relocated-configured deeper/configured &&
+	echo "$(pwd)/deeper/configured" >expect &&
+	git -C deeper/configured rev-parse --show-toplevel >actual &&
+	test_cmp expect actual
+'
+
+test_expect_success 'move refuses a mismatched checkout-specific core.worktree' '
+	git worktree add --detach mismatched &&
+	git -C mismatched config --worktree core.worktree "$(pwd)" &&
+	test_must_fail git worktree move mismatched other-place &&
+	test_path_is_dir mismatched &&
+	test_path_is_missing other-place
+'
+
 test_done

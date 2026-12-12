@@ -1473,6 +1473,44 @@ out:
 	return ret;
 }
 
+static int collect_root_worktree_config(struct worktree_move *move,
+					 const char *gitdir)
+{
+	struct config_set cs = { 0 };
+	struct strbuf rel = STRBUF_INIT;
+	char *config = xstrfmt("%s/config.worktree", gitdir);
+	const char *value;
+	int ret = 0;
+
+	git_configset_init(&cs);
+	if (access(config, F_OK) && errno == ENOENT)
+		goto out;
+	if (git_configset_add_file(&cs, config)) {
+		ret = error(_("cannot read '%s'"), config);
+		goto out;
+	}
+	if (!git_configset_get_value(&cs, "core.worktree", &value, NULL)) {
+		char *owner = !value ? NULL : is_absolute_path(value) ? xstrdup(value) :
+			xstrfmt("%s/%s", gitdir, value);
+		char *resolved = owner ? real_pathdup(owner, 0) : NULL;
+
+		if (!resolved || fspathcmp(resolved, move->source))
+			ret = error(_("core.worktree in '%s' does not match checkout"), config);
+		else
+			add_move_edit(move, config, is_absolute_path(value) ?
+				      move->destination :
+				      relative_path(move->destination, gitdir, &rel),
+				      MOVE_WORKTREE_CONFIG);
+		free(resolved);
+		free(owner);
+	}
+out:
+	git_configset_clear(&cs);
+	strbuf_release(&rel);
+	free(config);
+	return ret;
+}
+
 int move_worktree_with_submodules(struct worktree *wt, const char *path,
 				 int use_relative_paths)
 {
@@ -1500,6 +1538,9 @@ int move_worktree_with_submodules(struct worktree *wt, const char *path,
 
 	move.source = source;
 	move.destination = destination;
+	if (wt->repo->repository_format_worktree_config &&
+	    collect_root_worktree_config(&move, gitdir))
+		goto out;
 	if (repo_init(&checkout, gitdir, source)) {
 		error(_("cannot open worktree '%s'"), source);
 		goto out;
